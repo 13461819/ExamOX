@@ -1,0 +1,87 @@
+name: Build SQLD IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'SQLD-current.zip'
+      - '.github/workflows/sqld-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sqld-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Extract current project only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f SQLD-current.zip
+          shasum -a 256 SQLD-current.zip
+          mkdir -p "$RUNNER_TEMP/sqld-source"
+          unzip -q SQLD-current.zip -d "$RUNNER_TEMP/sqld-source"
+          test -f "$RUNNER_TEMP/sqld-source/ExamOX/ExamOX.xcodeproj/project.pbxproj"
+          xcodebuild -version
+      - name: Validate question bank
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path(os.environ['RUNNER_TEMP'])/'sqld-source/ExamOX/ExamOX/questions.json'
+          q = json.loads(p.read_text())
+          assert q and len({x['id'] for x in q}) == len(q)
+          for x in q:
+              assert all(x[k] for k in ['subject','question','explanation','source'])
+              if x.get('options') is not None:
+                  assert len(x['options']) in (4,5)
+                  assert 0 <= x['correctIndex'] < len(x['options'])
+                  assert len(set(x['options'])) == len(x['options'])
+                  assert 'optionExplanations' not in x or len(x['optionExplanations']) == len(x['options'])
+              else:
+                  assert isinstance(x['answer'], bool)
+          print(f"Question bank: {len(q)} total, {sum(x.get('options') is not None for x in q)} multiple-choice")
+          PY
+      - name: Build iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sqld-source/ExamOX"
+          xcodebuild -project ExamOX.xcodeproj -scheme ExamOX \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/sqld-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Verify and package IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/sqld-build/Build/Products/Release-iphoneos/ExamOX.app"
+          test -f "$APP/Info.plist"
+          test -f "$APP/questions.json"
+          cmp "$APP/questions.json" "$RUNNER_TEMP/sqld-source/ExamOX/ExamOX/questions.json"
+          test -f "$APP/Assets.car"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+          test "$BUNDLE_ID" = com.personal.sqldstudy
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Info.plist")
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          NAME="SQLD-${VERSION}-b${BUILD}-${SHORT_SHA}"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/sqld-ipa/Payload" "$GITHUB_WORKSPACE/dist"
+          cp -R "$APP" "$RUNNER_TEMP/sqld-ipa/Payload/"
+          (cd "$RUNNER_TEMP/sqld-ipa" && zip -qr "$GITHUB_WORKSPACE/dist/$NAME.ipa" Payload)
+          unzip -tq "$GITHUB_WORKSPACE/dist/$NAME.ipa"
+          printf '### Built %s\n- Commit: %s\n- Source: SQLD-current.zip\n' "$NAME" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*.ipa
+          if-no-files-found: error
